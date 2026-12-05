@@ -215,12 +215,16 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader: translated"
                     ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader: does not translate, its pipelines' draws are dropped"
-                    ),
+                    Err(e) => {
+                        tracing::warn!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            parts = %parts_of(&self.container),
+                            "shader: does not translate, its pipelines' draws are dropped"
+                        );
+                        dump_untranslated(self.stage, &self.hash, &self.container);
+                    }
                 }
                 if let Some(e) = larp_shader::emit::live_quads_fell_back() {
                     tracing::debug!(
@@ -712,6 +716,47 @@ pub(crate) fn take_drops() -> Vec<(String, u64)> {
     drops
 }
 
+/// The parts of a container that did not translate, each as its FourCC and size
+/// (`DXIL 5120, STAT 312`); or, for bytes that are no container, their first 16.
+fn parts_of(bytes: &[u8]) -> String {
+    match larp_shader::Container::parse(bytes) {
+        Ok(c) => {
+            let parts: Vec<String> = c
+                .parts
+                .iter()
+                .map(|p| format!("{} {}", String::from_utf8_lossy(&p.fourcc.0), p.data.len()))
+                .collect();
+            let (major, minor) = c.version;
+            format!("{} B container v{major}.{minor}: {}", bytes.len(), parts.join(", "))
+        }
+        Err(e) => {
+            let head: Vec<String> = bytes.iter().take(16).map(|b| format!("{b:02x}")).collect();
+            format!("{} B, {e}: {}", bytes.len(), head.join(" "))
+        }
+    }
+}
+
+/// `LARP_DUMP_UNTRANSLATED=<folder>`: each container that does not translate is
+/// written there as `<hash>.<stage>.dxbc`, for a report or `larp shader-info`.
+fn dump_untranslated(stage: &str, hash: &str, bytes: &[u8]) {
+    static FOLDER: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let Some(folder) = FOLDER.get_or_init(|| {
+        let folder = std::path::PathBuf::from(std::env::var_os("LARP_DUMP_UNTRANSLATED")?);
+        std::fs::create_dir_all(&folder).ok()?;
+        Some(folder)
+    }) else {
+        return;
+    };
+    let path = folder.join(format!("{hash}.{stage}.dxbc"));
+    match std::fs::write(&path, bytes) {
+        Ok(()) => tracing::info!(path = %path.display(), "shader: untranslated container written"),
+        Err(e) => {
+            let path = path.display();
+            tracing::warn!(%path, error = %e, "shader: untranslated container not written")
+        }
+    }
+}
+
 /// The stage's container, if it has one.
 fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
     if code.code.is_null() || code.size == 0 {
@@ -800,12 +845,57 @@ pub(crate) extern "system" fn create_compute(
 pub(crate) extern "system" fn create_compute_x(
     this: This,
     desc: *const ComputeHead,
-    _extensions: u32,
-    _extended: *const u8,
+    extensions: u32,
+    extended: *const u8,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    note_compute_extensions(desc, extensions, extended);
     create_compute(this, desc, iid, out)
+}
+
+/// With `LARP_DUMP_UNTRANSLATED` set: a line for each distinct compute container the
+/// title creates with console extensions, with the extensions' first bytes, so a
+/// container that does not translate can be matched to what came with it. The layout
+/// of an extension is not known; 16 bytes of each are shown (at most 8 of them).
+fn note_compute_extensions(desc: *const ComputeHead, extensions: u32, extended: *const u8) {
+    static SEEN: Mutex<Option<std::collections::HashSet<[u8; 32]>>> = Mutex::new(None);
+    if extensions == 0 || std::env::var_os("LARP_DUMP_UNTRANSLATED").is_none() {
+        return;
+    }
+    // SAFETY: the title passes a description (null is tolerated).
+    let Some(desc) = (unsafe { desc.as_ref() }) else { return };
+    if desc.stage.code.is_null() || desc.stage.size == 0 {
+        return;
+    }
+    // SAFETY: the title passes `size` bytes of shader code.
+    let code = unsafe { std::slice::from_raw_parts(desc.stage.code, desc.stage.size) };
+    let full = blake3::hash(code);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.get_or_insert_with(Default::default).insert(*full.as_bytes()) {
+        return;
+    }
+    let shown = if extended.is_null() {
+        "null".to_owned()
+    } else {
+        let len = 16 * extensions.min(8) as usize;
+        // SAFETY: the title passes `extensions` extensions; each is taken to be at least
+        // 16 bytes, which holds for any record of a type and a pointer.
+        let bytes = unsafe { std::slice::from_raw_parts(extended, len) };
+        bytes
+            .chunks(16)
+            .map(|c| c.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    let hex = full.to_hex();
+    tracing::info!(
+        hash = &hex[..16],
+        extensions,
+        parts = %parts_of(code),
+        extended = %shown,
+        "compute pipeline: created with console extensions"
+    );
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
